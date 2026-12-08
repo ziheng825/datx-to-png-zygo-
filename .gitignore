@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+runtime/
+DATX_PNG/
+*.datx
+*.xlsx
+*.xls
+*.zip
+*.log
