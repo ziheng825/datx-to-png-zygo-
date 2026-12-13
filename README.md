@@ -1,36 +1,53 @@
-# DATX to PNG
+# DATX Studio
 
-把支持的 ZYGO `.datx` 表面高度数据批量导出为白底黑框 PNG。每张图包含二维高度图、前角居中的三维图和共用的高度色标。适合离线查看和比较表面形貌，不需要安装 Mx。
+Windows 桌面版 ZYGO DATX 表面形貌批量导出工具。界面使用 Flutter，HDF5 读取、滤波和绘图由随程序打包的 Python 后端完成。
 
-## Windows 用户：下载后直接使用
+## Windows 用户
 
-1. 在本仓库 **Releases** 中下载 `datx-to-png-v1.0.0-windows-x64.zip`。不要选 GitHub 自动生成的 `Source code (zip)`，后者不含运行环境。
-2. 完整解压，进入 `DATX` 文件夹，保留旁边的 `runtime` 文件夹。
-3. 把一个 `.datx` 或整个数据文件夹拖到 `拖入导出图片.bat`；不想显示底部粗糙度和处理说明，可用 `拖入导出图片_无底部文字.bat`。也可以双击 BAT 选择文件夹。
-4. 按提示选择色标范围（最低到最高、最大绝对值对称、99% 细节）和高度单位（自动、nm 或 µm）。
-5. 结果保存在输入位置的 `DATX_PNG` 文件夹。输入目录会递归处理；已有同名结果会跳过，不修改输入文件。
+在仓库的 **Releases** 页面下载最新的 Windows x64 免安装 ZIP，完整解压后运行 `DATX Studio.exe`。不要只复制 EXE，旁边由发布包提供的 `data` 和 `backend` 目录必须保留。
 
-## 从源码运行
+## 功能
 
-本版免安装包在 Windows x64、Python 3.13 环境下制作。下面是 Windows PowerShell 示例；请把 `sample.datx` 替换为自己的文件或文件夹：
+- 选择多个 `.datx` 文件或包含 DATX 的文件夹
+- 单独选择 PNG 输出目录
+- 去除形状、高通开关、自定义截止波长、缺测填充
+- 界面显示与常用 Mx 设置对应的去除形状、高斯样条固定、截止波长和内部/外部缺测填充
+- 可交互三维预览：左键拖动旋转、滚轮缩放、重置视角
+- 三维预览使用高分辨率轻量网格，拖动时自动降低细节保证流畅
+- 三维预览精度可选标准、高清和超清，默认高清
+- 三维高度比例可调，默认 55%，避免深坑造成过度放大
+- Zygo、C1、Viridis、Turbo、RdBu、Coolwarm、灰度和地形配色
+- 标准配色同样突出零附近主体高度，深坑和尖峰仍保留在完整色标范围内
+- 最低到最高、正负最大值、99% 细节和自定义固定色标
+- 自动、nm、µm 高度单位
+- 页脚开关、覆盖策略、实时进度、日志和结果预览
+
+## 开发运行
 
 ```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe datx_png.py --mx-800um --choose-scale "sample.datx"
+flutter pub get
+flutter run -d windows
 ```
 
-非交互示例：不加底部文字，色标按最低到最高，Z 单位为纳米。
+源码运行时需要把便携 Python 运行时放到 `backend/runtime`，其中应包含 `python.exe`、依赖库和 Tcl/Tk。
+源码仓库不会提交 `backend/runtime`、`build` 或 `dist`。
+
+## 构建
+
+完整构建会执行静态分析、Flutter 测试、后端端到端测试和 Windows Release 编译：
 
 ```powershell
-.\.venv\Scripts\python.exe datx_png.py --mx-800um --scale-mode minmax --height-unit nm --no-footer "sample.datx"
+.\tool\build_release.ps1 -Version 1.3.0
 ```
 
-运行 `python datx_png.py --help` 可查看全部参数。源码目录中的 BAT 调用系统 Python；使用虚拟环境时建议直接执行上述命令。
+如果 Release 已编译，只需重新打包：
 
-## 适用范围与结果解释
+```powershell
+.\tool\package_release.ps1 -Version 1.3.0
+```
 
-- 读取单个 `Data/Surface` 高度数据集，需支持的像素横向标定及 `NanoMeters` 高度单位。不是所有 DATX 变体都支持；800 µm 预设要求横向像素为正方形。
-- 两个拖拽入口均使用去平面、800 µm 离线近似滤波和缺测点插值。`Sa`、`Sq`、`Sz` 根据处理后的表面计算，**含插值点**，不保证与 Mx 的结果一致。关闭底部文字仅影响显示。
-- 色标参考 ZYGO 风格，并非官方调色表。绿色接近相对零高度，颜色过渡宽度按各测点有效高度的绝对值第 98 百分位调整。色标上下限和颜色过渡宽度是两项不同的设置；同色不一定表示不同图片上相同的绝对高度。
-- 工具不附带实验数据、商业 Mx 软件或其授权文件。本项目为独立工具，与 ZYGO 无官方关联。
+产物位于 `dist`。ZIP 内必须保留 `data` 和 `backend` 两个目录，不能只复制 EXE。
+
+## 结果边界
+
+800 µm 高通滤波是离线近似，不是 ZYGO Mx 官方算法。工具生成的 Sa、Sq、Sz 包含插值点，正式论文数据仍应以相同设置的 Mx 结果为准。本项目不包含实验数据、商业 Mx 软件或授权文件。

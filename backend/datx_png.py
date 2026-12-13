@@ -1,5 +1,6 @@
 """Export offline inspection views from supported ZYGO surface datasets."""
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -114,9 +115,92 @@ def zygo_palette(low, high, z, measured):
     return cmap
 
 
+def c1_palette(low, high):
+    stops = np.array([-1., -.42, -.10, -.030, -.010, -.003, 0., .006, .020, .12, .47, 1.])
+    tails = matplotlib.colormaps["RdBu_r"]([.04, .10, .17, .74, .83, .90, .96])[:, :3]
+    tails = .82 * tails + .18 * np.array([.78, .77, .74])
+    middle = [matplotlib.colors.to_rgb(c) for c in ("#78afb9", "#98bd9a", "#d8c87e", "#e9b079", "#e5a087")]
+    colors = np.vstack((tails[:3], middle, tails[3:]))
+    keep = ((stops >= 0) | (low < 0)) & ((stops <= 0) | (high > 0))
+    values = stops[keep] * np.where(stops[keep] < 0, -low, high)
+    cmap = LinearSegmentedColormap.from_list(
+        "C1", list(zip((values - low) / (high - low), colors[keep])), N=8192
+    )
+    cmap.set_bad("#797979")
+    return cmap
+
+
+def choose_palette(name, low, high, z, measured):
+    if name == "zygo":
+        return zygo_palette(low, high, z, measured)
+    if name == "c1":
+        return c1_palette(low, high)
+    names = {
+        "viridis": "viridis",
+        "turbo": "turbo",
+        "rdbu": "RdBu_r",
+        "coolwarm": "coolwarm",
+        "greys": "Greys_r",
+        "terrain": "terrain",
+    }
+    if name not in names:
+        raise ValueError(f"Unknown palette: {name}")
+    base = matplotlib.colormaps[names[name]]
+    heights = np.abs(z[measured & np.isfinite(z)])
+    span = float(np.percentile(heights, 98)) if heights.size else 0.0
+    if span <= 1e-12:
+        cmap = base.copy()
+    else:
+        levels = np.linspace(low, high, 512)
+        scale = np.abs(levels) / span
+        coords = np.where(
+            levels < 0,
+            .5 * (1 - np.minimum(scale, 1)),
+            .5 * (1 + np.minimum(scale, 1)),
+        )
+        colors = base(coords)
+        cmap = LinearSegmentedColormap.from_list(
+            f"{name}_centered", list(zip(np.linspace(0, 1, len(levels)), colors)), N=8192
+        )
+    cmap.set_bad("#797979")
+    return cmap
+
+
+def write_preview(path, source, z, dx, dy, low, high, palette, cmap, resolution):
+    stride = max(1, int(np.ceil(max(z.shape) / resolution)))
+    sample = z[::stride, ::stride]
+    finite = z[np.isfinite(z)]
+    center_span = float(np.percentile(np.abs(finite), 98)) if finite.size else 0.0
+    grid = [
+        [None if not np.isfinite(value) else round(float(value), 6) for value in row]
+        for row in sample
+    ]
+    payload = {
+        "source": source.stem,
+        "spacingXUm": float(dx * stride),
+        "spacingYUm": float(dy * stride),
+        "scaleMinUm": float(low),
+        "scaleMaxUm": float(high),
+        "palette": palette,
+        "centerSpanUm": center_span,
+        "colors": [
+            "#{:02x}{:02x}{:02x}".format(*(np.asarray(cmap(value))[:3] * 255).astype(np.uint8))
+            for value in np.linspace(0, 1, 96)
+        ],
+        "z": grid,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+
+
 @plt.style.context("default")
 def export(src, target, limit, fill_max=0, mx_proxy=False, hide_footer=False, auto_scale=False,
-           mode="p99", height_unit="auto"):
+           mode="p99", height_unit="auto", palette="zygo", filter_enabled=None,
+           filter_period=800., form_remove=True, fill_missing=True,
+           fixed_min=None, fixed_max=None, preview_path=None, preview_resolution=240):
     with h5py.File(src, "r") as f:
         surfaces = list(f["Data/Surface"].values())
         if len(surfaces) != 1:
@@ -131,35 +215,56 @@ def export(src, target, limit, fill_max=0, mx_proxy=False, hide_footer=False, au
     iy, ix = np.nonzero(good)
     if len(ix) < 3:
         raise ValueError("Too few valid pixels")
-    coefs, _, rank, _ = np.linalg.lstsq(np.column_stack((ix, iy, np.ones(ix.size))), z[good], rcond=None)
-    if rank < 3:
-        raise ValueError("Cannot fit a plane")
     h, w = z.shape
     z[~good] = np.nan
-    z -= coefs[0] * np.arange(w) + coefs[1] * np.arange(h)[:, None] + coefs[2]
-    if mx_proxy:
+    if form_remove:
+        coefs, _, rank, _ = np.linalg.lstsq(
+            np.column_stack((ix, iy, np.ones(ix.size))), z[good], rcond=None
+        )
+        if rank < 3:
+            raise ValueError("Cannot fit a plane")
+        z -= coefs[0] * np.arange(w) + coefs[1] * np.arange(h)[:, None] + coefs[2]
+    if filter_enabled is None:
+        filter_enabled = mx_proxy
+    if filter_enabled:
         from mx_proxy import highpass_fill
-        z = highpass_fill(z, dx, dy, 800)
-        v = z-z.mean()
-        sa, sq, sz = np.mean(np.abs(v)), np.std(v), np.ptp(v)
-    z = (z - np.nanmedian(z)) / 1000
+        z = highpass_fill(z, dx, dy, filter_period, fill_missing)
+    elif fill_missing:
+        from mx_proxy import harmonic_fill
+        z = harmonic_fill(z)
+    finite = np.isfinite(z)
+    v = z[finite] - np.mean(z[finite])
+    sa, sq, sz = np.mean(np.abs(v)), np.std(v), np.ptp(v)
+    center = np.nanmedian(z)
+    z = (z - center) / 1000
     note = "DATX replot | best-fit plane removed; median = 0"
+    if not form_remove:
+        note = "DATX replot | plane retained; median = 0"
     if not auto_scale:
         note += " | fixed colour limits"
-    if mx_proxy:
-        note = (f"Free-end spline, 800 um (experimental) | interpolated {np.sum(~good):,} pixels | "
+    if filter_enabled:
+        note = (f"Free-end spline, {filter_period:g} um (experimental) | interpolated {np.sum(~good):,} pixels | "
                 f"Sa {sa:.1f} / Sq {sq:.1f} / Sz {sz:.1f} nm (not Mx results)")
     if fill_max:
         z, filled, missing = fill_small_holes(z, fill_max, dx, dy)
         note = (f"Display interpolation | interior holes <= {fill_max} pixels | "
                 f"filled {filled:,} of {missing:,} missing pixels | plane removed")
         print(f"{src.name}: {filled}/{missing} missing pixels filled", flush=True)
-    low, high = scale_bounds(z, good, mode) if auto_scale else (-limit, limit)
+    if fixed_min is not None and fixed_max is not None:
+        if not np.isfinite(fixed_min) or not np.isfinite(fixed_max) or fixed_min >= fixed_max:
+            raise ValueError("Invalid fixed colour limits")
+        low, high = fixed_min, fixed_max
+    else:
+        low, high = scale_bounds(z, np.isfinite(z), mode) if auto_scale else (-limit, limit)
     small = height_unit == "nm" or (height_unit == "auto" and auto_scale and max(abs(low),abs(high)) < 1)
     unit, factor = ("nm", 1000.) if small else ("\u00b5m", 1.)
     formatter = FuncFormatter(lambda value, _: f"{value*factor:g}")
     normal = Normalize(low, high)
-    cmap = zygo_palette(low, high, z, good)
+    cmap = choose_palette(palette, low, high, z, np.isfinite(z))
+    if preview_path is not None:
+        write_preview(
+            preview_path, src, z, dx, dy, low, high, palette, cmap, preview_resolution
+        )
     fig = plt.figure(figsize=(10.8, 5.4), layout="constrained")
     try:
         grid = fig.add_gridspec(1, 3, width_ratios=(1, 1.08, .032), wspace=.08)
@@ -200,7 +305,7 @@ def export(src, target, limit, fill_max=0, mx_proxy=False, hide_footer=False, au
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as out:
             try:
-                metadata = {"Description": note, "Palette": "Zygo reference: sampled blue-green-yellow-red; adaptive P98 transition; linear axis; unofficial",
+                metadata = {"Description": note, "Palette": palette,
                             "View": "Orthographic; elevation 34; azimuth -45; roll 0"}
                 if auto_scale:
                     metadata["ColorScale"] = f"{mode}; {low*factor:g} to {high*factor:g} {unit}"
@@ -219,6 +324,22 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--fill-max", type=int, default=0, help="Also export a display copy filling interior holes up to this area in pixels")
     parser.add_argument("--mx-800um", action="store_true", help="Export a separate validated-against-examples 800 um approximation")
+    parser.add_argument("--filter", choices=("none", "spline"), default="spline",
+                        help="High-pass method; spline is an offline Mx approximation")
+    parser.add_argument("--filter-period", type=float, default=800.,
+                        help="High-pass cutoff period in micrometres")
+    parser.add_argument("--form-remove", action=argparse.BooleanOptionalAction, default=True,
+                        help="Fit and remove a plane before filtering")
+    parser.add_argument("--fill-missing", action=argparse.BooleanOptionalAction, default=True,
+                        help="Interpolate missing height cells")
+    parser.add_argument("--palette", default="zygo",
+                        choices=("zygo", "c1", "viridis", "turbo", "rdbu", "coolwarm", "greys", "terrain"))
+    parser.add_argument("--scale-min", type=float, help="Fixed lower colour limit in micrometres")
+    parser.add_argument("--scale-max", type=float, help="Fixed upper colour limit in micrometres")
+    parser.add_argument("--overwrite", action="store_true", help="Replace existing PNG output")
+    parser.add_argument("--preview-json", type=Path, help="Write a lightweight interactive 3D preview grid")
+    parser.add_argument("--preview-resolution", type=int, default=240,
+                        help="Maximum interactive preview grid size (96-360)")
     parser.add_argument("--no-footer", action="store_true", help="Omit the processing note beneath the plots")
     scale = parser.add_mutually_exclusive_group()
     scale.add_argument("--limit", type=float, help="Override automatic scaling with symmetric colour limits, micrometres")
@@ -233,6 +354,14 @@ def main():
         parser.error("--limit must be positive")
     if args.fill_max < 0:
         parser.error("--fill-max must not be negative")
+    if args.filter_period <= 0:
+        parser.error("--filter-period must be positive")
+    if not 96 <= args.preview_resolution <= 360:
+        parser.error("--preview-resolution must be between 96 and 360")
+    if (args.scale_min is None) != (args.scale_max is None):
+        parser.error("--scale-min and --scale-max must be used together")
+    if args.scale_min is not None and args.scale_min >= args.scale_max:
+        parser.error("--scale-min must be less than --scale-max")
     if not args.paths:
         from tkinter import Tk, filedialog
         win = Tk()
@@ -254,38 +383,71 @@ def main():
         if args.height_unit is None:
             return 0
     failed = written = skipped = 0
+    preview_written = False
+    jobs = []
     for item in args.paths:
         item = item.resolve()
         is_dir = item.is_dir()
         root = item if is_dir else item.parent
         files = sorted(root.rglob("*.datx")) if is_dir else [item]
-        for src in files:
-            try:
-                if not src.is_file() or src.suffix.lower() != ".datx":
-                    raise ValueError("Expected a DATX file or a directory")
-                tag = {"minmax":"最低最高","maxabs":"最大绝对值","p99":"自适应色标"}[mode] if args.auto_scale else f"z{args.limit:g}um"
-                if args.height_unit != "auto":
-                    tag += "_" + args.height_unit
-                tag += "_Zygo原色_正角"
-                target = (args.out or root / "DATX_PNG") / src.relative_to(root).with_suffix(f".{tag}.png")
-                versions = [(target, 0)]
-                if args.mx_800um:
-                    versions = [(target.with_suffix(".free800um.png"), 0)]
-                if args.fill_max:
-                    versions.append((target.with_suffix(f".fill{args.fill_max}.png"), args.fill_max))
-                for dst, area in versions:
-                    if args.no_footer:
-                        dst = dst.with_name(dst.stem + "_无底部文字.png")
-                    if dst.exists():
-                        skipped += 1
-                        continue
-                    export(src, dst, args.limit, area, args.mx_800um and not area, args.no_footer, args.auto_scale, mode, args.height_unit)
-                    print(f"OK: {dst}", flush=True)
-                    written += 1
-            except Exception as exc:
-                print(f"ERROR: {src}: {exc}", file=sys.stderr)
-                failed += 1
+        jobs.extend((src, root) for src in files)
+    print(f"TOTAL\t{len(jobs)}", flush=True)
+    for index, (src, root) in enumerate(jobs, 1):
+        print(f"PROGRESS\t{index}\t{len(jobs)}\t{src.name}", flush=True)
+        try:
+            if not src.is_file() or src.suffix.lower() != ".datx":
+                raise ValueError("Expected a DATX file or a directory")
+            tag = {"minmax":"最低最高","maxabs":"最大绝对值","p99":"自适应色标"}[mode] if args.auto_scale else f"z{args.limit:g}um"
+            if args.height_unit != "auto":
+                tag += "_" + args.height_unit
+            palette_tags = {
+                "zygo": "Zygo原色", "c1": "C1雾蓝砖红", "viridis": "Viridis",
+                "turbo": "Turbo", "rdbu": "冷暖", "coolwarm": "Coolwarm",
+                "greys": "灰度", "terrain": "地形",
+            }
+            tag += "_" + palette_tags[args.palette]
+            tag += f"_HP{args.filter_period:g}um" if args.filter == "spline" else "_NoHP"
+            tag += "_Fill" if args.fill_missing else "_NoFill"
+            tag += "_Plane" if args.form_remove else "_NoPlane"
+            if args.scale_min is not None:
+                tag += f"_{args.scale_min:g}to{args.scale_max:g}um"
+            target = (args.out or root / "DATX_PNG") / (
+                src.relative_to(root) if root in src.parents else Path(src.name)
+            )
+            target = target.with_suffix(f".{tag}.png")
+            versions = [(target, 0)]
+            if args.mx_800um:
+                versions = [(target.with_suffix(".free800um.png"), 0)]
+            if args.fill_max:
+                versions.append((target.with_suffix(f".fill{args.fill_max}.png"), args.fill_max))
+            for dst, area in versions:
+                if args.no_footer:
+                    dst = dst.with_name(dst.stem + "_无底部文字.png")
+                if dst.exists() and not args.overwrite:
+                    skipped += 1
+                    print(f"SKIP: {dst}", flush=True)
+                    continue
+                if dst.exists():
+                    dst.unlink()
+                export(
+                    src, dst, args.limit, area, False, args.no_footer,
+                    args.auto_scale, mode, args.height_unit, args.palette,
+                    args.filter == "spline", args.filter_period, args.form_remove,
+                    args.fill_missing, args.scale_min, args.scale_max,
+                    None if preview_written else args.preview_json,
+                    args.preview_resolution
+                )
+                if args.preview_json is not None and not preview_written:
+                    preview_written = True
+                    print(f"PREVIEW\t{args.preview_json.resolve()}", flush=True)
+                print(f"OUTPUT\t{dst}", flush=True)
+                print(f"OK: {dst}", flush=True)
+                written += 1
+        except Exception as exc:
+            print(f"ERROR: {src}: {exc}", file=sys.stderr, flush=True)
+            failed += 1
     print(f"Exported: {written}; already present: {skipped}; failed: {failed}")
+    print(f"SUMMARY\t{written}\t{skipped}\t{failed}\t{args.out or ''}")
     return int(failed > 0)
 
 

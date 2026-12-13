@@ -5,7 +5,35 @@ from scipy.linalg import solveh_banded
 from scipy.sparse.linalg import spsolve
 
 
-def highpass_fill(z, dx, dy, period):
+def harmonic_fill(z):
+    """Fill missing cells from their measured neighbours."""
+    good = np.isfinite(z)
+    y, x = np.where(~good)
+    if not len(x):
+        return z
+    h, w = z.shape
+    idx = np.full(z.shape, -1)
+    idx[y, x] = np.arange(len(x))
+    degree = np.zeros(len(x))
+    rhs = degree.copy()
+    rr, cc = [], []
+    for sy, sx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+        v = np.flatnonzero((x + sx >= 0) & (y + sy >= 0) & (x + sx < w) & (y + sy < h))
+        yy, xx = y[v] + sy, x[v] + sx
+        j = idx[yy, xx]
+        degree[v] += 1
+        rhs[v[j < 0]] += z[yy[j < 0], xx[j < 0]]
+        rr.extend(v[j >= 0])
+        cc.extend(j[j >= 0])
+    op = sparse.diags(degree, format="csr") - sparse.csr_matrix(
+        (np.ones(len(rr)), (rr, cc)), shape=(len(x), len(x))
+    )
+    out = z.copy()
+    out[y, x] = spsolve(op, rhs)
+    return out
+
+
+def highpass_fill(z, dx, dy, period, fill_missing=True):
     if not np.isclose(dx, dy):
         raise ValueError("This preset was checked only with square pixels")
     good = np.isfinite(z)
@@ -25,22 +53,4 @@ def highpass_fill(z, dx, dy, period):
         solved = solveh_banded(ab, low if axis==0 else low.T, lower=True, check_finite=False)
         low = solved if axis==0 else solved.T
     result = z-low
-    y, x = np.where(~good)
-    if not len(x):
-        return result
-    idx = np.full(z.shape, -1)
-    idx[y, x] = np.arange(len(x))
-    degree = np.zeros(len(x))
-    rhs = degree.copy()
-    rr, cc = [], []
-    for sy, sx in ((0,1),(0,-1),(1,0),(-1,0)):
-        v = np.flatnonzero((x+sx>=0)&(y+sy>=0)&(x+sx<w)&(y+sy<h))
-        yy, xx = y[v]+sy, x[v]+sx
-        j = idx[yy, xx]
-        degree[v] += 1
-        rhs[v[j<0]] += result[yy[j<0], xx[j<0]]
-        rr.extend(v[j>=0])
-        cc.extend(j[j>=0])
-    op = sparse.diags(degree,format="csr") - sparse.csr_matrix((np.ones(len(rr)),(rr,cc)),shape=(len(x),len(x)))
-    result[y,x] = spsolve(op, rhs)
-    return result
+    return harmonic_fill(result) if fill_missing else result
